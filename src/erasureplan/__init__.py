@@ -1,18 +1,19 @@
-"""Per-entity decision profiles kept in a small fixed table.
+"""Global durability decision profile kept in one compact decision tree.
 
-Only the first few entities that appear in the training stream get a profile.
-Entities that arrive later are answered with the same fixed answer, so the
-table stays tiny no matter how many entities the deployment sees.
+The erasure-coding-vs-replica rule is shared by every storage bucket: bucket
+identity carries no information, so per-bucket profiles leave most buckets
+with no usable archive once deployments grow. Pooling every labelled row and
+fitting a single shallow tree instead yields a profile whose quality does not
+depend on how many buckets exist and whose serialized form stays well below
+the size ceiling regardless of deployment scale.
 """
 
 from __future__ import annotations
 
-import struct
-
-HEADER = b"PF1"
-CAPACITY = 10
-PROFILE_DEPTH = 2
-PROFILE_LEAF_DIV = 18
+HEADER = b"PF2"
+MAX_DEPTH = 4
+MIN_LEAF_DIV = 64
+MIN_LEAF_FLOOR = 4
 
 
 def _impurity(positives, total):
@@ -24,24 +25,18 @@ def _impurity(positives, total):
 
 
 def _leaf(rows):
-    positives = 0
-    for _feats, label in rows:
-        if label:
-            positives += 1
+    positives = sum(1 for _feats, label in rows if label)
     return ("l", 1 if positives * 2 >= len(rows) else 0)
 
 
 def _best_split(rows, feature_count):
     total = len(rows)
-    total_pos = 0
-    for _feats, label in rows:
-        if label:
-            total_pos += 1
+    total_pos = sum(1 for _feats, label in rows if label)
     base = _impurity(total_pos, total)
     best = None
     best_gain = 0.0
     for feature in range(feature_count):
-        ordered = sorted((feats[feature], 1 if label else 0) for feats, label in rows)
+        ordered = sorted((feats[feature], label) for feats, label in rows)
         left_total = 0
         left_pos = 0
         for index in range(total - 1):
@@ -70,12 +65,14 @@ def _best_split(rows, feature_count):
 
 def _grow(rows, depth, feature_count, min_leaf):
     labels = {label for _feats, label in rows}
-    if depth >= PROFILE_DEPTH or len(labels) < 2 or len(rows) < 2 * min_leaf:
+    if depth >= MAX_DEPTH or len(labels) < 2 or len(rows) < 2 * min_leaf:
         return _leaf(rows)
     split = _best_split(rows, feature_count)
     if split is None:
         return _leaf(rows)
     feature, threshold, left, right = split
+    if len(left) < min_leaf or len(right) < min_leaf:
+        return _leaf(rows)
     return (
         "n",
         feature,
@@ -85,6 +82,18 @@ def _grow(rows, depth, feature_count, min_leaf):
     )
 
 
+def fit(samples):
+    rows = [
+        (tuple(int(v) for v in feats), 1 if int(label) else 0)
+        for _entity, feats, label in samples
+    ]
+    feature_count = len(rows[0][0]) if rows else 0
+    if not rows or feature_count == 0:
+        return {"tree": ("l", 0)}
+    min_leaf = max(MIN_LEAF_FLOOR, len(rows) // MIN_LEAF_DIV)
+    return {"tree": _grow(rows, 0, feature_count, min_leaf)}
+
+
 def _walk(node, feats):
     while node[0] == "n":
         _tag, feature, threshold, left, right = node
@@ -92,37 +101,11 @@ def _walk(node, feats):
     return node[1]
 
 
-def fit(samples):
-    rows = []
-    for entity, feats, label in samples:
-        rows.append((int(entity), tuple(int(v) for v in feats), 1 if int(label) else 0))
-    feature_count = len(rows[0][1]) if rows else 0
-    buckets = {}
-    keep = []
-    for entity, feats, label in rows:
-        if entity in buckets:
-            buckets[entity].append((feats, label))
-        elif len(keep) < CAPACITY:
-            keep.append(entity)
-            buckets[entity] = [(feats, label)]
-    profiles = {}
-    for entity in keep:
-        part = buckets[entity]
-        profiles[entity] = _grow(
-            part, 0, feature_count, max(2, len(part) // PROFILE_LEAF_DIV)
-        )
-    return {"keep": keep, "profiles": profiles}
-
-
 def score(model, queries):
-    profiles = model["profiles"]
+    tree = model["tree"]
     out = []
-    for entity, feats in queries:
-        profile = profiles.get(int(entity))
-        if profile is None:
-            out.append(0)
-            continue
-        out.append(_walk(profile, tuple(int(v) for v in feats)))
+    for _entity, feats in queries:
+        out.append(_walk(tree, tuple(int(v) for v in feats)))
     return out
 
 
@@ -142,7 +125,10 @@ def _write(node, out):
 def _read(data, pos):
     tag = data[pos]
     if tag == 0:
-        return ("l", data[pos + 1]), pos + 2
+        label = data[pos + 1]
+        if label not in (0, 1):
+            raise ValueError("bad leaf label")
+        return ("l", label), pos + 2
     if tag != 1:
         raise ValueError("bad profile tag")
     feature = data[pos + 1]
@@ -155,10 +141,7 @@ def _read(data, pos):
 def serialize(model):
     body = bytearray()
     body.extend(HEADER)
-    body.append(len(model["keep"]))
-    for entity in model["keep"]:
-        body.extend(struct.pack(">H", entity))
-        _write(model["profiles"][entity], body)
+    _write(model["tree"], body)
     return bytes(body)
 
 
@@ -166,15 +149,7 @@ def deserialize(data):
     data = bytes(data)
     if not data.startswith(HEADER):
         raise ValueError("bad profile header")
-    count = data[len(HEADER)]
-    pos = len(HEADER) + 1
-    keep = []
-    profiles = {}
-    for _ in range(count):
-        entity = struct.unpack(">H", data[pos:pos + 2])[0]
-        pos += 2
-        keep.append(entity)
-        profiles[entity], pos = _read(data, pos)
+    tree, pos = _read(data, len(HEADER))
     if pos != len(data):
         raise ValueError("trailing bytes")
-    return {"keep": keep, "profiles": profiles}
+    return {"tree": tree}
